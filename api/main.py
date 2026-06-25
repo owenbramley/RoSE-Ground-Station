@@ -1131,7 +1131,8 @@ async def _mjpeg_generator(camera_id: str):
         await asyncio.sleep(idle_sleep)
 
 
-def _native_mjpeg_proxy_generator(rover_url: str):
+def _native_mjpeg_proxy_open(rover_url: str):
+    """Open a connection to the rover MJPEG stream and return (response, content_type)."""
     req = urllib.request.Request(
         rover_url,
         headers={
@@ -1140,12 +1141,20 @@ def _native_mjpeg_proxy_generator(rover_url: str):
             "User-Agent": "RoSE-Ground-Station/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=10) as res:
+    res = urllib.request.urlopen(req, timeout=10)
+    content_type = res.headers.get("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
+    return res, content_type
+
+
+def _native_mjpeg_proxy_iter(res):
+    try:
         while True:
             chunk = res.read(65536)
             if not chunk:
                 break
             yield chunk
+    finally:
+        res.close()
 
 
 @app.get("/api/camera/{camera_id}")
@@ -1285,7 +1294,7 @@ async def native_camera(camera_id: str, _token: str = Depends(require_auth)):
     stream["direct_urls"] = direct_urls
     stream["proxy_url"] = proxy_url
     stream["url"] = stream["direct_url"]
-    stream["urls"] = direct_urls
+    stream["urls"] = [*direct_urls, proxy_url]
     stream["proxied"] = False
     stream["transport"] = "direct-mjpeg"
     return stream
@@ -1302,13 +1311,14 @@ async def native_camera_proxy(camera_id: str, _token: str = Depends(require_auth
     if not rover_url:
         raise HTTPException(status_code=503, detail="Rover camera service did not return a stream URL")
     try:
-        return StreamingResponse(
-            _native_mjpeg_proxy_generator(rover_url),
-            media_type="multipart/x-mixed-replace",
-            headers={"Cache-Control": "no-store"},
-        )
+        res, content_type = _native_mjpeg_proxy_open(rover_url)
     except OSError as e:
         raise HTTPException(status_code=503, detail=f"Rover MJPEG stream unavailable: {e}")
+    return StreamingResponse(
+        _native_mjpeg_proxy_iter(res),
+        media_type=content_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/camera/{camera_id}/stop")
@@ -1477,6 +1487,10 @@ class DashboardTimerAction(BaseModel):
     action: Literal["start", "pause", "resume", "stop", "reset", "lap"]
 
 
+class Camera360CaptureRequest(BaseModel):
+    camera_id: Optional[str] = None
+
+
 @app.get("/api/dashboard/timer")
 async def get_dashboard_timer(_t: str = Depends(require_auth)):
     return {"timer": dashboard_timer.snapshot()}
@@ -1512,9 +1526,10 @@ async def subsystem_overview(_t: str = Depends(require_auth)):
 
 
 @app.post("/api/camera360/capture")
-async def capture_360_image(_t: str = Depends(require_auth)):
+async def capture_360_image(req: Optional[Camera360CaptureRequest] = None, _t: str = Depends(require_auth)):
     try:
-        return {"ok": True, "capture": bridge.capture_360_image()}
+        req = req or Camera360CaptureRequest()
+        return {"ok": True, "capture": bridge.capture_360_image(req.camera_id)}
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
 
